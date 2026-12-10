@@ -8,10 +8,14 @@ import java.io.IOException;
 import java.io.StringWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Properties;
 
+import org.apache.maven.model.Model;
+import org.apache.maven.model.Parent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import io.quarkus.bootstrap.resolver.maven.workspace.ModelUtils;
 import io.quarkus.devtools.testing.registry.client.TestRegistryClientBuilder;
 import io.quarkus.maven.dependency.ArtifactCoords;
 import picocli.CommandLine;
@@ -149,6 +153,56 @@ public class MavenProjectInfoAndUpdateTest extends RegistryClientBuilderTestBase
                 .contains("artifactId: quarkus-bom")
                 .contains("artifactId: acme-bom")
                 .contains("newVersion: 1.0.0");
+    }
+
+    @Test
+    void testUpdateMultiModuleProjectFromParentPom() throws Exception {
+
+        final CliDriver.Result createResult = run(workDir(), "create", "app", "acme-multi-module-update",
+                "-x supersonic,acme-quarkiverse-extension");
+        assertThat(createResult.exitCode).isEqualTo(CommandLine.ExitCode.OK)
+                .as(() -> "Expected OK return code." + createResult);
+        assertThat(createResult.stdout).contains("SUCCESS")
+                .as(() -> "Expected confirmation that the project has been created." + createResult);
+
+        // turn the application into a module of a parent POM that imports the platform BOMs
+        final Path projectDir = workDir().resolve("acme-multi-module-update");
+        final Path moduleDir = Files.createDirectory(projectDir.resolve("app"));
+        Files.move(projectDir.resolve("src"), moduleDir.resolve("src"));
+        Files.move(projectDir.resolve("pom.xml"), moduleDir.resolve("pom.xml"));
+
+        final Model moduleModel = ModelUtils.readModel(moduleDir.resolve("pom.xml"));
+        final Model parentModel = new Model();
+        parentModel.setModelVersion(moduleModel.getModelVersion());
+        parentModel.setGroupId(moduleModel.getGroupId());
+        parentModel.setArtifactId(moduleModel.getArtifactId() + "-parent");
+        parentModel.setVersion(moduleModel.getVersion());
+        parentModel.setPackaging("pom");
+        parentModel.setProperties(moduleModel.getProperties());
+        parentModel.setDependencyManagement(moduleModel.getDependencyManagement());
+        parentModel.addModule(moduleDir.getFileName().toString());
+        ModelUtils.persistModel(projectDir.resolve("pom.xml"), parentModel);
+
+        final Parent parent = new Parent();
+        parent.setGroupId(parentModel.getGroupId());
+        parent.setArtifactId(parentModel.getArtifactId());
+        parent.setVersion(parentModel.getVersion());
+        moduleModel.setParent(parent);
+        moduleModel.setGroupId(null);
+        moduleModel.setVersion(null);
+        moduleModel.setProperties(new Properties());
+        moduleModel.setDependencyManagement(null);
+        ModelUtils.persistModel(moduleDir.resolve("pom.xml"), moduleModel);
+
+        final CliDriver.Result updateResult = run(projectDir, "update", "--platform-version=1.0.0", "--no-rewrite");
+        assertThat(updateResult.getExitCode()).isEqualTo(0);
+        assertQuarkusPlatformBomUpdates(updateResult.stdout,
+                ArtifactCoords.pom("org.acme.quarkus.platform", "quarkus-bom", "[2.0.0 -> 1.0.0]"),
+                ArtifactCoords.pom("org.acme.quarkus.platform", "acme-bom", "[2.0.0 -> 1.0.0]"));
+
+        assertThat(projectDir.resolve("target").resolve("rewrite").resolve("rewrite.yaml"))
+                .as(() -> "Expected the update command to generate an OpenRewrite recipe. " + updateResult)
+                .exists();
     }
 
     private static void assertPlatformBomExtensions(String output, ArtifactCoords bom, String... extensions) {
